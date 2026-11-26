@@ -1,0 +1,10 @@
+[package]
+name = "git-snapshot"
+version = "0.1.0"
+edition = "2024"
+description = "Magit-style non-destructive Git snapshots stored in refs/stash"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+snafu = "0.8"
+tempfile = "3"
