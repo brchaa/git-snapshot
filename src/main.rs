@@ -23,60 +23,63 @@ fn main() -> Result<()> {
 
     match cli.command {
         Command::Save(args) => {
-            let created = store.create(&args.into_create_request())?;
+            let created = store.create(args.into_snapshot_kind())?;
             println!(
-                "Created snapshot '{}' ({})",
-                created.name,
+                "Created snapshot {} ({})",
+                created.stash,
                 created.oid.short()
             );
         }
-        Command::Apply { name } => match store.apply(name.as_deref())? {
-            ApplyOutcome::Applied { name, oid } => {
-                println!("Applied snapshot '{name}' ({})", oid.short());
+        Command::Apply { stash } => match store.apply(stash.as_deref())? {
+            ApplyOutcome::Applied { stash, oid } => {
+                println!("Applied snapshot {stash} ({})", oid.short());
             }
-            ApplyOutcome::AppliedWithoutIndex { name, oid } => {
+            ApplyOutcome::AppliedWithoutIndex { stash, oid } => {
                 eprintln!(
-                    "Warning: could not restore index state for '{name}'; applied changes to worktree only"
+                    "Warning: could not restore index state for {stash}; applied changes to worktree only"
+                );
+                println!("Applied snapshot {stash} ({}) (without index)", oid.short());
+            }
+        },
+        Command::Pop { stash } => match store.pop(stash.as_deref())? {
+            PopOutcome::Popped { stash, oid } => {
+                println!("Popped snapshot {stash} ({})", oid.short());
+            }
+            PopOutcome::AppliedEntryKept { stash, oid } => {
+                eprintln!(
+                    "Warning: applied {stash} but its reflog entry no longer names the applied snapshot; the entry was kept"
+                );
+                println!("Applied snapshot {stash} ({}) (entry kept)", oid.short());
+            }
+            PopOutcome::AppliedWithoutIndexKept { stash, oid } => {
+                eprintln!(
+                    "Warning: could not restore index state for {stash}; applied to worktree only and kept snapshot"
                 );
                 println!(
-                    "Applied snapshot '{name}' ({}) (without index)",
+                    "Applied snapshot {stash} ({}) without index (snapshot kept)",
                     oid.short()
                 );
             }
         },
-        Command::Pop { name } => match store.pop(name.as_deref())? {
-            PopOutcome::Popped { name, oid } => {
-                println!("Popped snapshot '{name}' ({})", oid.short());
-            }
-            PopOutcome::AppliedWithoutIndexKept { name, oid } => {
-                eprintln!(
-                    "Warning: could not restore index state for '{name}'; applied to worktree only and kept snapshot"
-                );
-                println!(
-                    "Applied snapshot '{name}' ({}) without index (snapshot kept)",
-                    oid.short()
-                );
-            }
-        },
-        Command::Drop { name } => {
-            let dropped = store.drop(name.as_deref())?;
+        Command::Drop { stash } => {
+            let dropped = store.drop(stash.as_deref())?;
             println!(
-                "Dropped snapshot '{}' ({})",
-                dropped.name,
+                "Dropped snapshot {} ({})",
+                dropped.stash,
                 dropped.oid.short()
             );
         }
         Command::List => {
             let entries = store.list()?;
-            if let Some(name_width) = entries.iter().map(|e| e.name.as_str().len()).max() {
+            if let Some(stash_width) = entries.iter().map(|e| e.stash.selector().len()).max() {
                 for entry in entries {
                     println!(
                         "{:<width$}  {}  {}  {}",
-                        entry.name.as_str(),
+                        entry.stash,
                         entry.oid.short(),
                         entry.relative_date,
                         entry.subject,
-                        width = name_width
+                        width = stash_width
                     );
                 }
             }

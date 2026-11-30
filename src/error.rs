@@ -21,20 +21,16 @@ pub enum Error {
     #[snafu(display("cannot create snapshot while the index contains unmerged entries"))]
     UnmergedIndex,
 
-    /// Snapshot name fails Git ref formatting rules.
-    #[snafu(display("invalid snapshot name '{name}'"))]
-    InvalidSnapshotName { name: String },
+    /// Stash target is not a `refs/stash` reflog selector.
+    #[snafu(display("invalid stash reference '{target}' (expected stash@{{N}})"))]
+    InvalidStashRef { target: String },
 
-    /// Target snapshot ref already exists and `--force` was not given.
-    #[snafu(display("snapshot '{name}' already exists (use --force to overwrite)"))]
-    SnapshotAlreadyExists { name: String },
+    /// Requested `refs/stash` reflog entry does not exist.
+    #[snafu(display("stash 'stash@{{{index}}}' not found"))]
+    StashNotFound { index: usize },
 
-    /// Requested snapshot ref does not exist under `refs/wip/`.
-    #[snafu(display("snapshot '{name}' not found"))]
-    SnapshotNotFound { name: String },
-
-    /// No snapshots exist under `refs/wip/`.
-    #[snafu(display("no snapshots found under refs/wip/"))]
+    /// `refs/stash` holds no reflog entries.
+    #[snafu(display("no snapshots found in refs/stash"))]
     NoSnapshots,
 
     /// Target scope contains no changes relative to its baseline.

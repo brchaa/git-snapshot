@@ -1,14 +1,15 @@
-//! CLI argument definitions and conversion to snapshot domain requests.
+//! CLI argument definitions and conversion to snapshot domain kinds.
 
 use clap::{Args, Parser, Subcommand};
 
-use crate::snapshot::{CreateRequest, SnapshotKind};
+use crate::git::UntrackedMode;
+use crate::snapshot::SnapshotKind;
 
-/// Magit-style non-destructive Git snapshots stored in `refs/wip/<name>`.
+/// Magit-style non-destructive Git snapshots stored in the `refs/stash` reflog.
 #[derive(Debug, Parser)]
 #[command(
     name = "git-snapshot",
-    about = "Magit-style non-destructive Git snapshots stored in refs/wip/<name>"
+    about = "Magit-style non-destructive Git snapshots stored in the refs/stash reflog"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -23,49 +24,39 @@ pub struct SaveArgs {
     both: bool,
 
     /// Snapshot only staged (index) changes.
-    #[arg(long, group = "scope", conflicts_with = "include_untracked")]
+    #[arg(long, group = "scope", conflicts_with = "untracked")]
     index: bool,
 
     /// Snapshot only unstaged (worktree) changes.
     #[arg(long, group = "scope")]
     worktree: bool,
 
-    /// Include untracked, non-ignored files in the snapshot.
-    #[arg(short = 'u', long)]
+    /// Also snapshot untracked, non-ignored files.
+    #[arg(short = 'u', long, group = "untracked")]
     include_untracked: bool,
 
-    /// Custom message embedded in the snapshot commit subject.
-    #[arg(short = 'm', long)]
-    message: Option<String>,
-
-    /// Overwrite an existing snapshot with the same name.
-    #[arg(short = 'f', long)]
-    force: bool,
-
-    /// Snapshot name under `refs/wip/` (auto-generated if omitted).
-    name: Option<String>,
+    /// Also snapshot untracked and ignored files.
+    #[arg(short = 'a', long, group = "untracked")]
+    all: bool,
 }
 
 impl SaveArgs {
-    /// Normalizes CLI flags into a validated domain [`CreateRequest`].
-    pub fn into_create_request(self) -> CreateRequest {
-        let kind = if self.index {
-            SnapshotKind::Index
-        } else if self.worktree {
-            SnapshotKind::Worktree {
-                include_untracked: self.include_untracked,
-            }
+    /// Normalizes CLI flags into a validated domain [`SnapshotKind`].
+    pub fn into_snapshot_kind(self) -> SnapshotKind {
+        let untracked = if self.all {
+            UntrackedMode::All
+        } else if self.include_untracked {
+            UntrackedMode::Normal
         } else {
-            SnapshotKind::Both {
-                include_untracked: self.include_untracked,
-            }
+            UntrackedMode::Excluded
         };
 
-        CreateRequest {
-            kind,
-            name: self.name,
-            message: self.message,
-            force: self.force,
+        if self.index {
+            SnapshotKind::Index
+        } else if self.worktree {
+            SnapshotKind::Worktree { untracked }
+        } else {
+            SnapshotKind::Both { untracked }
         }
     }
 }
@@ -73,28 +64,33 @@ impl SaveArgs {
 /// Supported subcommands mirroring Magit snapshot and stash operations.
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum Command {
-    /// Create a non-destructive snapshot under `refs/wip/<name>`.
+    /// Create a non-destructive snapshot at the tip of the `refs/stash` reflog.
     Save(SaveArgs),
 
-    /// Apply a snapshot without removing its ref (defaults to latest).
+    /// Apply a snapshot without removing it (newest if omitted).
     Apply {
-        /// Snapshot name under `refs/wip/` (latest if omitted).
-        name: Option<String>,
+        /// Reflog selector such as `stash@{0}` (newest if omitted).
+        stash: Option<String>,
     },
 
-    /// Apply a snapshot and drop its ref if index state was restored cleanly (defaults to latest).
+    /// Apply a snapshot and drop its reflog entry when index state was restored cleanly.
+    ///
+    /// Deletion is best-effort like `git stash pop`; use `apply` to never delete an entry.
+    /// Newest entry when the selector is omitted.
     Pop {
-        /// Snapshot name under `refs/wip/` (latest if omitted).
-        name: Option<String>,
+        /// Reflog selector such as `stash@{0}` (newest if omitted).
+        stash: Option<String>,
     },
 
-    /// Delete a snapshot ref (defaults to latest).
+    /// Drop a snapshot reflog entry (newest if omitted).
+    ///
+    /// Avoid concurrent stash mutations through Git, Magit, or linked worktrees while dropping.
     Drop {
-        /// Snapshot name under `refs/wip/` (latest if omitted).
-        name: Option<String>,
+        /// Reflog selector such as `stash@{0}` (newest if omitted).
+        stash: Option<String>,
     },
 
-    /// List snapshots under `refs/wip/` ordered newest first.
+    /// List snapshot entries in the `refs/stash` reflog, newest first.
     List,
 }
 

@@ -9,6 +9,9 @@ use snafu::ResultExt;
 
 use crate::error::{GitCommandFailedSnafu, NotAGitWorktreeSnafu, Result, UnbornHeadSnafu};
 
+/// Ref whose reflog holds every snapshot, matching `git stash` and Magit's Stashes section.
+pub(crate) const STASH_REF: &str = "refs/stash";
+
 /// Git object identifier (commit or tree hash) returned by Git commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Oid(String);
@@ -59,6 +62,17 @@ impl TempIndexWorkspace {
     }
 }
 
+/// Untracked-file capture policy applied to `git ls-files --others`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UntrackedMode {
+    /// Capture no untracked files.
+    Excluded,
+    /// Capture untracked files that are not ignored (`--exclude-standard`).
+    Normal,
+    /// Capture untracked and ignored files, matching `git stash --all`.
+    All,
+}
+
 /// Captured tree object IDs representing current index, worktree, and untracked state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CapturedTrees {
@@ -67,10 +81,10 @@ pub(crate) struct CapturedTrees {
     pub(crate) untracked: Option<Oid>,
 }
 
-/// Raw ref metadata returned by `git for-each-ref`.
+/// One entry read from the `refs/stash` reflog.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RawRefEntry {
-    pub(crate) ref_name: String,
+pub(crate) struct StashEntry {
+    pub(crate) index: usize,
     pub(crate) oid: Oid,
     pub(crate) relative_date: String,
     pub(crate) subject: String,
@@ -153,12 +167,6 @@ impl GitRepo {
         })
     }
 
-    /// Validates whether `full_ref` satisfies `git check-ref-format`.
-    pub(crate) fn check_ref_format(&self, full_ref: &str) -> Result<bool> {
-        let out = self.run(&["check-ref-format", full_ref], None, None)?;
-        Ok(out.status.success())
-    }
-
     /// Resolves `HEAD^{commit}`, returning [`crate::error::Error::UnbornHead`] if unborn.
     pub(crate) fn head_commit(&self) -> Result<Oid> {
         let out = self.run(
@@ -179,9 +187,9 @@ impl GitRepo {
         Ok(Oid::new(raw))
     }
 
-    /// Returns the commit subject line of `HEAD`.
-    pub(crate) fn head_subject(&self) -> Result<String> {
-        self.run_stdout_trimmed(&["log", "-1", "--format=%s", "HEAD"], None)
+    /// Returns `<abbreviated-hash> <subject>` for `HEAD`, the summary Magit embeds in snapshot messages.
+    pub(crate) fn head_summary(&self) -> Result<String> {
+        self.run_stdout_trimmed(&["log", "-1", "--format=%h %s", "HEAD", "--"], None)
     }
 
     /// Returns the checked-out short branch name, or `None` when `HEAD` is detached.
@@ -208,10 +216,10 @@ impl GitRepo {
     pub(crate) fn capture_trees(
         &self,
         include_worktree: bool,
-        include_untracked: bool,
+        untracked: UntrackedMode,
     ) -> Result<CapturedTrees> {
         let index = self.write_index_tree()?;
-        if !include_worktree && !include_untracked {
+        if !include_worktree && untracked == UntrackedMode::Excluded {
             return Ok(CapturedTrees {
                 index,
                 worktree: None,
@@ -225,22 +233,20 @@ impl GitRepo {
         } else {
             None
         };
-        let untracked = if include_untracked {
-            self.write_untracked_tree(&workspace)?
-        } else {
-            None
-        };
+        let untracked_tree = self.write_untracked_tree(&workspace, untracked)?;
 
         Ok(CapturedTrees {
             index,
             worktree,
-            untracked,
+            untracked: untracked_tree,
         })
     }
 
     /// Creates a commit object directly from `tree`, `parents`, and `message`.
+    ///
+    /// Commit signing is disabled so snapshots never depend on signing keys, matching Magit.
     pub(crate) fn commit_tree(&self, tree: &Oid, parents: &[&Oid], message: &str) -> Result<Oid> {
-        let mut args = vec!["commit-tree", tree.as_str()];
+        let mut args = vec!["-c", "commit.gpgsign=false", "commit-tree", tree.as_str()];
         for parent in parents {
             args.push("-p");
             args.push(parent.as_str());
@@ -252,9 +258,9 @@ impl GitRepo {
         Ok(Oid::new(raw))
     }
 
-    /// Resolves `full_ref` to a commit OID, returning `None` if the ref does not exist.
-    pub(crate) fn resolve_ref_commit(&self, full_ref: &str) -> Result<Option<Oid>> {
-        let target = format!("{full_ref}^{{commit}}");
+    /// Resolves `rev` to a commit OID, returning `None` when it names no commit.
+    pub(crate) fn resolve_commit(&self, rev: &str) -> Result<Option<Oid>> {
+        let target = format!("{rev}^{{commit}}");
         let out = self.run(&["rev-parse", "--verify", "--quiet", &target], None, None)?;
         if !out.status.success() {
             return Ok(None);
@@ -262,16 +268,16 @@ impl GitRepo {
         Ok(Some(Oid::new(String::from_utf8_lossy(&out.stdout))))
     }
 
-    /// Updates or creates `full_ref` pointing to `new_oid`, preserving its reflog.
-    pub(crate) fn update_ref(&self, full_ref: &str, new_oid: &Oid, reflog_msg: &str) -> Result<()> {
+    /// Appends `oid` to the `refs/stash` reflog under `message`, matching `git stash` storage.
+    pub(crate) fn store_stash(&self, oid: &Oid, message: &str) -> Result<()> {
         self.run_checked(
             &[
                 "update-ref",
                 "--create-reflog",
                 "-m",
-                reflog_msg,
-                full_ref,
-                new_oid.as_str(),
+                message,
+                STASH_REF,
+                oid.as_str(),
             ],
             None,
             None,
@@ -279,24 +285,32 @@ impl GitRepo {
         Ok(())
     }
 
-    /// Atomically deletes `full_ref` if it still points to `expected_oid`.
-    pub(crate) fn delete_ref(&self, full_ref: &str, expected_oid: &Oid) -> Result<()> {
-        self.run_checked(
-            &["update-ref", "-d", full_ref, expected_oid.as_str()],
-            None,
-            None,
-        )?;
-        Ok(())
+    /// Drops the `selector` reflog entry after confirming it still names `expected`.
+    ///
+    /// Returns `false` instead of deleting when the selector already names another entry.
+    /// Git exposes no compare-and-delete for a single reflog entry, so a concurrent writer
+    /// (Git or Magit, including from a linked worktree) that moves the slot between this
+    /// confirmation and the delete can still shift the target.
+    pub(crate) fn drop_stash(&self, selector: &str, expected: &Oid) -> Result<bool> {
+        if self.resolve_commit(selector)?.as_ref() != Some(expected) {
+            return Ok(false);
+        }
+        self.run_checked(&["stash", "drop", selector], None, None)?;
+        Ok(true)
     }
 
-    /// Lists refs under `prefix` sorted by committer date descending.
-    pub(crate) fn list_refs(&self, prefix: &str) -> Result<Vec<RawRefEntry>> {
+    /// Lists `refs/stash` reflog entries newest first, or nothing when the ref is absent.
+    pub(crate) fn list_stashes(&self) -> Result<Vec<StashEntry>> {
+        if self.resolve_commit(STASH_REF)?.is_none() {
+            return Ok(Vec::new());
+        }
+
         let out = self.run_checked(
             &[
-                "for-each-ref",
-                "--sort=-committerdate",
-                "--format=%(refname)%00%(objectname)%00%(committerdate:relative)%00%(subject)",
-                prefix,
+                "reflog",
+                "show",
+                "--format=%gd%x00%H%x00%cr%x00%gs",
+                STASH_REF,
             ],
             None,
             None,
@@ -308,13 +322,16 @@ impl GitRepo {
                 continue;
             }
             let mut fields = line.split(|&byte| byte == 0);
-            let (Some(ref_name), Some(oid), Some(relative_date), Some(subject)) =
+            let (Some(selector), Some(oid), Some(relative_date), Some(subject)) =
                 (fields.next(), fields.next(), fields.next(), fields.next())
             else {
                 continue;
             };
-            entries.push(RawRefEntry {
-                ref_name: String::from_utf8_lossy(ref_name).into_owned(),
+            let Some(index) = parse_stash_index(selector) else {
+                continue;
+            };
+            entries.push(StashEntry {
+                index,
                 oid: Oid::new(String::from_utf8_lossy(oid)),
                 relative_date: String::from_utf8_lossy(relative_date).into_owned(),
                 subject: String::from_utf8_lossy(subject).into_owned(),
@@ -381,12 +398,12 @@ impl GitRepo {
         Ok(Oid::new(raw))
     }
 
-    fn write_untracked_tree(&self, workspace: &TempIndexWorkspace) -> Result<Option<Oid>> {
-        let files = self.run_checked(
-            &["ls-files", "--others", "--exclude-standard", "-z"],
-            None,
-            None,
-        )?;
+    fn write_untracked_tree(
+        &self,
+        workspace: &TempIndexWorkspace,
+        untracked: UntrackedMode,
+    ) -> Result<Option<Oid>> {
+        let files = self.untracked_paths(untracked)?;
         if files.is_empty() {
             return Ok(None);
         }
@@ -399,6 +416,37 @@ impl GitRepo {
         )?;
         let raw = self.run_stdout_trimmed(&["write-tree"], Some(&temp_index))?;
         Ok(Some(Oid::new(raw)))
+    }
+
+    /// Returns the NUL-separated untracked paths selected by `untracked`.
+    fn untracked_paths(&self, untracked: UntrackedMode) -> Result<Vec<u8>> {
+        match untracked {
+            UntrackedMode::Excluded => Ok(Vec::new()),
+            UntrackedMode::Normal => self.run_checked(
+                &["ls-files", "--others", "--exclude-standard", "-z"],
+                None,
+                None,
+            ),
+            UntrackedMode::All => {
+                let mut paths = self.run_checked(
+                    &["ls-files", "--others", "--exclude-standard", "-z"],
+                    None,
+                    None,
+                )?;
+                paths.extend(self.run_checked(
+                    &[
+                        "ls-files",
+                        "--others",
+                        "--ignored",
+                        "--exclude-standard",
+                        "-z",
+                    ],
+                    None,
+                    None,
+                )?);
+                Ok(paths)
+            }
+        }
     }
 
     fn try_tree_oid(&self, rev: &str) -> Result<Option<Oid>> {
@@ -499,6 +547,15 @@ impl GitRepo {
         let out = self.run_checked(args, env_index, None)?;
         Ok(String::from_utf8_lossy(&out).trim().to_string())
     }
+}
+
+/// Extracts `N` from a `stash@{N}` reflog selector, tolerating the unshortened ref form.
+fn parse_stash_index(selector: &[u8]) -> Option<usize> {
+    let raw = std::str::from_utf8(selector).ok()?;
+    let digits = raw
+        .strip_prefix("stash@{")
+        .or_else(|| raw.strip_prefix("refs/stash@{"))?;
+    digits.strip_suffix('}')?.parse().ok()
 }
 
 #[cfg(test)]

@@ -4,9 +4,9 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
-use super::{ApplyOutcome, CreateRequest, PopOutcome, SnapshotKind, SnapshotName, SnapshotStore};
+use super::{ApplyOutcome, PopOutcome, SnapshotKind, SnapshotStore, StashRef};
 use crate::error::Error;
-use crate::git::GitRepo;
+use crate::git::{GitRepo, UntrackedMode};
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -21,21 +21,6 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).to_string()
-}
-
-fn run_git_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) {
-    let mut cmd = Command::new("git");
-    cmd.args(args).current_dir(dir);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let out = cmd.output().expect("git command should run");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
 }
 
 fn init_repo() -> TempDir {
@@ -64,37 +49,56 @@ fn assert_fsck_clean(dir: &Path) {
     );
 }
 
+fn reflog_subjects(dir: &Path) -> Vec<String> {
+    run_git(dir, &["reflog", "show", "--format=%gs", "refs/stash"])
+        .lines()
+        .map(|line| line.to_string())
+        .collect()
+}
+
 #[test]
-fn all_five_snapshot_kinds_are_non_destructive_and_fsck_clean() {
+fn every_snapshot_kind_is_non_destructive_and_lands_in_the_stash_reflog() {
     let kinds = [
         (
-            "both",
             SnapshotKind::Both {
-                include_untracked: false,
+                untracked: UntrackedMode::Excluded,
             },
+            "WIP on main: ",
         ),
         (
-            "both-u",
             SnapshotKind::Both {
-                include_untracked: true,
+                untracked: UntrackedMode::Normal,
             },
-        ),
-        ("index", SnapshotKind::Index),
-        (
-            "worktree",
-            SnapshotKind::Worktree {
-                include_untracked: false,
-            },
+            "WIP on main: ",
         ),
         (
-            "worktree-u",
-            SnapshotKind::Worktree {
-                include_untracked: true,
+            SnapshotKind::Both {
+                untracked: UntrackedMode::All,
             },
+            "WIP on main: ",
+        ),
+        (SnapshotKind::Index, "WIP on main: "),
+        (
+            SnapshotKind::Worktree {
+                untracked: UntrackedMode::Excluded,
+            },
+            "WIP on main: ",
+        ),
+        (
+            SnapshotKind::Worktree {
+                untracked: UntrackedMode::Normal,
+            },
+            "WIP on main: ",
+        ),
+        (
+            SnapshotKind::Worktree {
+                untracked: UntrackedMode::All,
+            },
+            "WIP on main: ",
         ),
     ];
 
-    for (name, kind) in kinds {
+    for (kind, expected_prefix) in kinds {
         let dir = init_repo();
         let root = dir.path();
 
@@ -107,16 +111,9 @@ fn all_five_snapshot_kinds_are_non_destructive_and_fsck_clean() {
         let worktree_before = fs::read_to_string(root.join("tracked.txt")).expect("read");
 
         let store = SnapshotStore::new(GitRepo::discover(root).expect("discover"));
-        let created = store
-            .create(&CreateRequest {
-                kind,
-                name: Some(name.to_string()),
-                message: None,
-                force: false,
-            })
-            .expect("create snapshot");
+        let created = store.create(kind).expect("create snapshot");
 
-        assert_eq!(created.name.as_str(), name);
+        assert_eq!(created.stash, StashRef::LATEST);
         assert_eq!(run_git(root, &["diff", "--cached"]), index_before);
         assert_eq!(
             fs::read_to_string(root.join("tracked.txt")).expect("read"),
@@ -124,7 +121,198 @@ fn all_five_snapshot_kinds_are_non_destructive_and_fsck_clean() {
         );
         assert!(root.join("untracked file.txt").exists());
         assert_fsck_clean(root);
+
+        let subjects = reflog_subjects(root);
+        assert_eq!(subjects.len(), 1, "one reflog entry for {kind:?}");
+        assert!(
+            subjects[0].starts_with(expected_prefix),
+            "unexpected subject {:?} for {kind:?}",
+            subjects[0]
+        );
+
+        let stash_list = run_git(root, &["stash", "list"]);
+        assert_eq!(stash_list.lines().count(), 1);
     }
+}
+
+#[test]
+fn messages_follow_magit_conventions() {
+    let dir = init_repo();
+    let root = dir.path();
+    let summary = format!(
+        "main: {}",
+        run_git(root, &["log", "-1", "--format=%h %s", "HEAD", "--"]).trim()
+    );
+
+    fs::write(root.join("tracked.txt"), "staged\n").expect("write");
+    run_git(root, &["add", "tracked.txt"]);
+    fs::write(root.join("tracked.txt"), "staged\nunstaged\n").expect("write");
+    fs::write(root.join("untracked.txt"), "untracked\n").expect("write");
+
+    let store = SnapshotStore::new(GitRepo::discover(root).expect("discover"));
+    let both = store
+        .create(SnapshotKind::Both {
+            untracked: UntrackedMode::Normal,
+        })
+        .expect("both");
+    assert_eq!(
+        run_git(root, &["log", "-1", "--format=%s", both.oid.as_str()]),
+        format!("WIP on {summary}\n")
+    );
+    assert_eq!(
+        run_git(
+            root,
+            &[
+                "log",
+                "-1",
+                "--format=%s",
+                &format!("{}^2", both.oid.as_str())
+            ]
+        ),
+        format!("index on {summary}\n")
+    );
+    assert_eq!(
+        run_git(
+            root,
+            &[
+                "log",
+                "-1",
+                "--format=%s",
+                &format!("{}^3", both.oid.as_str())
+            ]
+        ),
+        format!("untracked files on {summary}\n")
+    );
+
+    let worktree = store
+        .create(SnapshotKind::Worktree {
+            untracked: UntrackedMode::Excluded,
+        })
+        .expect("worktree");
+    assert_eq!(
+        run_git(
+            root,
+            &[
+                "log",
+                "-1",
+                "--format=%s",
+                &format!("{}^1", worktree.oid.as_str())
+            ]
+        ),
+        "pre-stash index\n"
+    );
+    assert_eq!(
+        run_git(
+            root,
+            &[
+                "log",
+                "-1",
+                "--format=%s",
+                &format!("{}^2", worktree.oid.as_str())
+            ]
+        ),
+        format!("index on {summary}\n")
+    );
+}
+
+#[test]
+fn detached_head_uses_magit_no_branch_label() {
+    let dir = init_repo();
+    let root = dir.path();
+    run_git(root, &["checkout", "--detach", "HEAD"]);
+    fs::write(root.join("tracked.txt"), "detached-change\n").expect("write");
+
+    let store = SnapshotStore::new(GitRepo::discover(root).expect("discover"));
+    store
+        .create(SnapshotKind::Worktree {
+            untracked: UntrackedMode::Excluded,
+        })
+        .expect("detached snapshot");
+
+    let subjects = reflog_subjects(root);
+    assert!(
+        subjects[0].starts_with("WIP on (no branch): "),
+        "unexpected subject {:?}",
+        subjects[0]
+    );
+}
+
+#[test]
+fn all_mode_captures_ignored_files_and_normal_mode_skips_them() {
+    let dir = init_repo();
+    let root = dir.path();
+    fs::write(root.join(".gitignore"), "*.log\n").expect("write");
+    run_git(root, &["add", ".gitignore"]);
+    run_git(root, &["commit", "-m", "ignore logs"]);
+
+    fs::write(root.join("debug.log"), "ignored-body\n").expect("write");
+    fs::write(root.join("notes.txt"), "untracked-body\n").expect("write");
+
+    let store = SnapshotStore::new(GitRepo::discover(root).expect("discover"));
+    store
+        .create(SnapshotKind::Worktree {
+            untracked: UntrackedMode::Normal,
+        })
+        .expect("normal");
+    let normal = store.list().expect("list")[0].oid.clone();
+    let normal_untracked = run_git(
+        root,
+        &[
+            "ls-tree",
+            "-r",
+            "--name-only",
+            &format!("{}^3", normal.as_str()),
+        ],
+    );
+    assert!(normal_untracked.contains("notes.txt"));
+    assert!(!normal_untracked.contains("debug.log"));
+
+    store
+        .create(SnapshotKind::Worktree {
+            untracked: UntrackedMode::All,
+        })
+        .expect("all");
+    let all = store.list().expect("list")[0].oid.clone();
+    let all_untracked = run_git(
+        root,
+        &[
+            "ls-tree",
+            "-r",
+            "--name-only",
+            &format!("{}^3", all.as_str()),
+        ],
+    );
+    assert!(all_untracked.contains("notes.txt"));
+    assert!(all_untracked.contains("debug.log"));
+
+    run_git(root, &["reset", "--hard", "HEAD"]);
+    fs::remove_file(root.join("debug.log")).expect("remove ignored");
+    fs::remove_file(root.join("notes.txt")).expect("remove untracked");
+    store.apply(Some("stash@{0}")).expect("apply all");
+    assert_eq!(
+        fs::read_to_string(root.join("debug.log")).expect("read ignored"),
+        "ignored-body\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("notes.txt")).expect("read untracked"),
+        "untracked-body\n"
+    );
+}
+
+#[test]
+fn snapshots_ignore_commit_signing_configuration() {
+    let dir = init_repo();
+    let root = dir.path();
+    run_git(root, &["config", "commit.gpgsign", "true"]);
+    run_git(root, &["config", "gpg.program", "false"]);
+    fs::write(root.join("tracked.txt"), "signed-config-change\n").expect("write");
+
+    let store = SnapshotStore::new(GitRepo::discover(root).expect("discover"));
+    store
+        .create(SnapshotKind::Worktree {
+            untracked: UntrackedMode::Excluded,
+        })
+        .expect("snapshot must not attempt signing");
 }
 
 #[test]
@@ -146,48 +334,31 @@ fn same_file_staged_and_unstaged_isolation_for_both_index_and_worktree() {
 
     let store = SnapshotStore::new(GitRepo::discover(root).expect("discover"));
     store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Both {
-                include_untracked: true,
-            },
-            name: Some("snap-both".to_string()),
-            message: Some("save both".to_string()),
-            force: false,
+        .create(SnapshotKind::Both {
+            untracked: UntrackedMode::Normal,
         })
         .expect("both");
+    store.create(SnapshotKind::Index).expect("index");
     store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Index,
-            name: Some("snap-index".to_string()),
-            message: None,
-            force: false,
-        })
-        .expect("index");
-    store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Worktree {
-                include_untracked: true,
-            },
-            name: Some("snap-worktree".to_string()),
-            message: None,
-            force: false,
+        .create(SnapshotKind::Worktree {
+            untracked: UntrackedMode::Normal,
         })
         .expect("worktree");
 
+    let entries = store.list().expect("list");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0].stash, StashRef(0));
+    assert_eq!(entries[0].stash.selector(), "stash@{0}");
+    assert_eq!(entries[2].stash.selector(), "stash@{2}");
+
     run_git(root, &["reset", "--hard", "HEAD"]);
     fs::remove_file(root.join("extra.txt")).expect("remove untracked");
-    let idx_oid = store
-        .list()
-        .expect("list")
-        .into_iter()
-        .find(|s| s.name.as_str() == "snap-index")
-        .expect("find")
-        .oid;
+    let index_snapshot = entries[1].clone();
     assert_eq!(
-        store.apply(Some("snap-index")).expect("apply index"),
+        store.apply(Some("stash@{1}")).expect("apply index"),
         ApplyOutcome::Applied {
-            name: SnapshotName("snap-index".to_string()),
-            oid: idx_oid,
+            stash: index_snapshot.stash,
+            oid: index_snapshot.oid,
         }
     );
     assert_eq!(
@@ -199,7 +370,7 @@ fn same_file_staged_and_unstaged_isolation_for_both_index_and_worktree() {
     assert!(!root.join("extra.txt").exists());
 
     run_git(root, &["reset", "--hard", "HEAD"]);
-    store.apply(Some("snap-worktree")).expect("apply worktree");
+    store.apply(Some("stash@{0}")).expect("apply worktree");
     assert_eq!(
         fs::read_to_string(root.join("tracked.txt")).expect("read"),
         worktree_only_restored
@@ -212,7 +383,7 @@ fn same_file_staged_and_unstaged_isolation_for_both_index_and_worktree() {
 
     run_git(root, &["reset", "--hard", "HEAD"]);
     fs::remove_file(root.join("extra.txt")).expect("remove untracked");
-    store.apply(Some("snap-both")).expect("apply both");
+    store.apply(Some("stash@{2}")).expect("apply both");
     assert_eq!(
         fs::read_to_string(root.join("tracked.txt")).expect("read"),
         both_content
@@ -226,7 +397,7 @@ fn same_file_staged_and_unstaged_isolation_for_both_index_and_worktree() {
 }
 
 #[test]
-fn apply_and_pop_handle_index_fallback_and_ref_preservation() {
+fn apply_and_pop_handle_index_fallback_and_reflog_preservation() {
     let dir = init_repo();
     let root = dir.path();
     fs::write(root.join("tracked.txt"), "1\n2\n3\n4\n5\n").expect("write");
@@ -238,13 +409,8 @@ fn apply_and_pop_handle_index_fallback_and_ref_preservation() {
 
     let store = SnapshotStore::new(GitRepo::discover(root).expect("discover"));
     store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Both {
-                include_untracked: false,
-            },
-            name: Some("clean-pop".to_string()),
-            message: None,
-            force: false,
+        .create(SnapshotKind::Both {
+            untracked: UntrackedMode::Excluded,
         })
         .expect("create clean-pop");
 
@@ -257,13 +423,8 @@ fn apply_and_pop_handle_index_fallback_and_ref_preservation() {
     run_git(root, &["add", "tracked.txt"]);
     fs::write(root.join("other.txt"), "snap-unstaged\n").expect("write");
     store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Both {
-                include_untracked: false,
-            },
-            name: Some("fallback-snap".to_string()),
-            message: None,
-            force: false,
+        .create(SnapshotKind::Both {
+            untracked: UntrackedMode::Excluded,
         })
         .expect("create fallback-snap");
 
@@ -286,7 +447,7 @@ fn apply_and_pop_handle_index_fallback_and_ref_preservation() {
     fs::write(root.join("tracked.txt"), "1\n2\n3-current\n4\n5\n").expect("write");
     run_git(root, &["add", "tracked.txt"]);
 
-    let pop_outcome = store.pop(Some("fallback-snap")).expect("pop fallback");
+    let pop_outcome = store.pop(Some("stash@{0}")).expect("pop fallback");
     assert!(matches!(
         pop_outcome,
         PopOutcome::AppliedWithoutIndexKept { .. }
@@ -310,19 +471,14 @@ fn pop_with_worktree_conflict_fails_and_preserves_snapshot() {
     fs::write(root.join("tracked.txt"), "from-snapshot\n").expect("write");
     let store = SnapshotStore::new(GitRepo::discover(root).expect("discover"));
     store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Worktree {
-                include_untracked: false,
-            },
-            name: Some("conflict-snap".to_string()),
-            message: None,
-            force: false,
+        .create(SnapshotKind::Worktree {
+            untracked: UntrackedMode::Excluded,
         })
         .expect("create");
 
     fs::write(root.join("tracked.txt"), "conflicting-local\n").expect("write");
     let err = store
-        .pop(Some("conflict-snap"))
+        .pop(Some("stash@{0}"))
         .expect_err("should fail on worktree conflict");
     assert!(matches!(err, Error::GitCommandFailed { .. }));
     assert_eq!(store.list().expect("list").len(), 1);
@@ -335,76 +491,33 @@ fn list_orders_newest_first_and_default_targets_latest_snapshot() {
     let store = SnapshotStore::new(GitRepo::discover(root).expect("discover"));
     assert!(store.list().expect("empty list").is_empty());
 
-    fs::write(root.join("tracked.txt"), "first\n").expect("write");
-    run_git_env(
-        root,
-        &["commit", "--allow-empty", "-m", "helper"],
-        &[("GIT_COMMITTER_DATE", "2025-01-01T00:00:00Z")],
-    );
-    run_git(root, &["reset", "--soft", "HEAD~1"]);
-
     fs::write(root.join("tracked.txt"), "first-change\n").expect("write");
     store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Worktree {
-                include_untracked: false,
-            },
-            name: Some("older".to_string()),
-            message: Some("older msg".to_string()),
-            force: false,
+        .create(SnapshotKind::Worktree {
+            untracked: UntrackedMode::Excluded,
         })
         .expect("older");
 
-    let older_oid = store
-        .list()
-        .expect("list")
-        .into_iter()
-        .find(|s| s.name.as_str() == "older")
-        .expect("older exists")
-        .oid;
-    let backdated = Command::new("git")
-        .args([
-            "commit-tree",
-            &format!("{older_oid}^{{tree}}"),
-            "-p",
-            &format!("{older_oid}^1"),
-            "-p",
-            &format!("{older_oid}^2"),
-            "-m",
-            "older backdated",
-        ])
-        .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
-        .current_dir(root)
-        .output()
-        .expect("commit-tree");
-    assert!(backdated.status.success());
-    let backdated_oid = String::from_utf8_lossy(&backdated.stdout)
-        .trim()
-        .to_string();
-    run_git(root, &["update-ref", "refs/wip/older", &backdated_oid]);
-
     fs::write(root.join("tracked.txt"), "newer-change\n").expect("write");
     store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Worktree {
-                include_untracked: false,
-            },
-            name: Some("newer".to_string()),
-            message: Some("newer msg".to_string()),
-            force: false,
+        .create(SnapshotKind::Worktree {
+            untracked: UntrackedMode::Excluded,
         })
         .expect("newer");
 
     let entries = store.list().expect("list");
     assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].name.as_str(), "newer");
-    assert_eq!(entries[1].name.as_str(), "older");
+    assert_eq!(entries[0].stash, StashRef(0));
+    assert_eq!(entries[1].stash, StashRef(1));
+    assert!(entries[0].subject.starts_with("WIP on main: "));
+    assert!(!entries[0].relative_date.is_empty());
 
     let dropped = store.drop(None).expect("drop latest");
-    assert_eq!(dropped.name.as_str(), "newer");
+    assert_eq!(dropped.stash, StashRef(0));
     let remaining = store.list().expect("list after drop");
     assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].name.as_str(), "older");
+    assert_eq!(remaining[0].stash, StashRef(0));
+    assert_eq!(remaining[0].subject, entries[1].subject);
 }
 
 #[test]
@@ -415,20 +528,15 @@ fn tracked_deletion_and_untracked_only_worktree_snapshot_restore_cleanly() {
 
     fs::write(root.join("only-untracked.txt"), "hello\n").expect("write");
     store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Worktree {
-                include_untracked: true,
-            },
-            name: Some("untracked-only".to_string()),
-            message: None,
-            force: false,
+        .create(SnapshotKind::Worktree {
+            untracked: UntrackedMode::Normal,
         })
         .expect("create untracked-only");
     assert_fsck_clean(root);
 
     fs::remove_file(root.join("only-untracked.txt")).expect("remove");
     store
-        .apply(Some("untracked-only"))
+        .apply(Some("stash@{0}"))
         .expect("apply untracked-only");
     assert_eq!(
         fs::read_to_string(root.join("only-untracked.txt")).expect("read"),
@@ -438,13 +546,8 @@ fn tracked_deletion_and_untracked_only_worktree_snapshot_restore_cleanly() {
     fs::remove_file(root.join("only-untracked.txt")).expect("remove");
     fs::remove_file(root.join("other.txt")).expect("delete tracked file");
     store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Worktree {
-                include_untracked: false,
-            },
-            name: Some("deleted-tracked".to_string()),
-            message: None,
-            force: false,
+        .create(SnapshotKind::Worktree {
+            untracked: UntrackedMode::Excluded,
         })
         .expect("create deleted-tracked");
     assert_fsck_clean(root);
@@ -452,13 +555,13 @@ fn tracked_deletion_and_untracked_only_worktree_snapshot_restore_cleanly() {
     run_git(root, &["checkout", "--", "other.txt"]);
     assert!(root.join("other.txt").exists());
     store
-        .apply(Some("deleted-tracked"))
+        .apply(Some("stash@{0}"))
         .expect("apply deleted-tracked");
     assert!(!root.join("other.txt").exists());
 }
 
 #[test]
-fn missing_and_empty_targets_and_non_stash_refs_report_expected_errors() {
+fn missing_invalid_and_non_stash_targets_report_expected_errors() {
     let dir = init_repo();
     let root = dir.path();
     let store = SnapshotStore::new(GitRepo::discover(root).expect("discover"));
@@ -468,68 +571,104 @@ fn missing_and_empty_targets_and_non_stash_refs_report_expected_errors() {
     assert!(matches!(store.drop(None), Err(Error::NoSnapshots)));
     assert!(matches!(
         store.apply(Some("missing")),
-        Err(Error::SnapshotNotFound { .. })
+        Err(Error::InvalidStashRef { .. })
+    ));
+    assert!(matches!(
+        store.apply(Some("stash@{5}")),
+        Err(Error::StashNotFound { index: 5 })
+    ));
+    assert!(matches!(
+        store.drop(Some("stash@{5}")),
+        Err(Error::StashNotFound { index: 5 })
     ));
 
     let head = run_git(root, &["rev-parse", "HEAD"]);
-    run_git(root, &["update-ref", "refs/wip/non-stash", head.trim()]);
+    run_git(
+        root,
+        &["update-ref", "--create-reflog", "refs/stash", head.trim()],
+    );
     let err = store
-        .apply(Some("non-stash"))
+        .apply(Some("stash@{0}"))
         .expect_err("non-stash commit should fail");
-    assert!(matches!(
-        err,
-        Error::GitCommandFailed { ref command, .. } if command.starts_with("stash apply --index")
-    ));
+    assert!(
+        matches!(
+            err,
+            Error::GitCommandFailed { ref command, .. } if command.starts_with("stash apply --index")
+        ),
+        "unexpected error {err:?}"
+    );
 }
 
 #[test]
-fn generate_name_sanitizes_branch_and_disambiguates_same_second_collisions() {
+fn selectors_resolve_through_the_reflog_not_gits_revision_parser() {
     let dir = init_repo();
     let root = dir.path();
-    run_git(root, &["checkout", "-b", "feat/foo.bar"]);
-    fs::write(root.join("tracked.txt"), "dirty\n").expect("write");
-
     let store = SnapshotStore::new(GitRepo::discover(root).expect("discover"));
-    let first = store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Worktree {
-                include_untracked: false,
-            },
-            name: None,
-            message: None,
-            force: false,
-        })
-        .expect("first auto");
-    let second = store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Worktree {
-                include_untracked: false,
-            },
-            name: None,
-            message: None,
-            force: false,
-        })
-        .expect("second auto");
 
-    assert!(first.name.as_str().starts_with("feat-foo-bar-"));
-    assert_ne!(first.name, second.name);
-    assert!(second.name.as_str().starts_with("feat-foo-bar-"));
+    fs::write(root.join("tracked.txt"), "first-change\n").expect("write");
+    store
+        .create(SnapshotKind::Worktree {
+            untracked: UntrackedMode::Excluded,
+        })
+        .expect("first");
+    fs::write(root.join("tracked.txt"), "second-change\n").expect("write");
+    store
+        .create(SnapshotKind::Worktree {
+            untracked: UntrackedMode::Excluded,
+        })
+        .expect("second");
+
+    for target in ["stash@{2}", "stash@{100000000}", "stash@{99999999999}"] {
+        assert!(
+            matches!(store.apply(Some(target)), Err(Error::StashNotFound { .. })),
+            "{target} must not resolve"
+        );
+        assert!(
+            matches!(store.drop(Some(target)), Err(Error::StashNotFound { .. })),
+            "{target} must not resolve"
+        );
+    }
+
+    assert_eq!(store.list().expect("list").len(), 2);
+    run_git(root, &["reset", "--hard", "HEAD"]);
+    assert!(matches!(
+        store.apply(Some("stash@{1}")),
+        Ok(ApplyOutcome::Applied { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(root.join("tracked.txt")).expect("read"),
+        "first-change\n"
+    );
 }
 
 #[test]
-fn edge_cases_empty_duplicate_force_invalid_detached_unborn_and_unmerged() {
+fn stash_ref_parses_short_long_and_bare_selectors() {
+    assert_eq!(StashRef::parse("stash@{3}").expect("short"), StashRef(3));
+    assert_eq!(
+        StashRef::parse("refs/stash@{2}").expect("long"),
+        StashRef(2)
+    );
+    assert_eq!(StashRef::parse("4").expect("bare"), StashRef(4));
+    assert_eq!(StashRef::parse("0").expect("zero").selector(), "stash@{0}");
+    assert_eq!(StashRef(7).to_string(), "stash@{7}");
+
+    for invalid in ["", "main@{0}", "stash@{x}", "stash@{0", "-1"] {
+        assert!(
+            matches!(StashRef::parse(invalid), Err(Error::InvalidStashRef { .. })),
+            "{invalid:?} should not parse"
+        );
+    }
+}
+
+#[test]
+fn edge_cases_empty_unborn_and_unmerged() {
     let dir = init_repo();
     let root = dir.path();
     let store = SnapshotStore::new(GitRepo::discover(root).expect("discover"));
 
     let empty_err = store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Both {
-                include_untracked: false,
-            },
-            name: None,
-            message: None,
-            force: false,
+        .create(SnapshotKind::Both {
+            untracked: UntrackedMode::Excluded,
         })
         .expect_err("clean tree should fail");
     assert!(matches!(empty_err, Error::NothingToSnapshot));
@@ -537,72 +676,18 @@ fn edge_cases_empty_duplicate_force_invalid_detached_unborn_and_unmerged() {
     fs::write(root.join("tracked.txt"), "staged-then-reverted\n").expect("write");
     run_git(root, &["add", "tracked.txt"]);
     fs::write(root.join("tracked.txt"), "base\n").expect("revert worktree to base");
-    let reverted_both = store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Both {
-                include_untracked: false,
-            },
-            name: None,
-            message: None,
-            force: false,
+    store
+        .create(SnapshotKind::Both {
+            untracked: UntrackedMode::Excluded,
         })
         .expect("staged-then-reverted should still create snapshot");
-    assert!(reverted_both.name.as_str().starts_with("main-"));
-
-    let dup_err = store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Both {
-                include_untracked: false,
-            },
-            name: Some(reverted_both.name.as_str().to_string()),
-            message: None,
-            force: false,
-        })
-        .expect_err("duplicate without force should fail");
-    assert!(matches!(dup_err, Error::SnapshotAlreadyExists { .. }));
-
-    let forced = store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Index,
-            name: Some(reverted_both.name.as_str().to_string()),
-            message: Some("overwritten".to_string()),
-            force: true,
-        })
-        .expect("force overwrite should succeed");
-    assert_eq!(forced.name, reverted_both.name);
-
-    let invalid_err = store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Index,
-            name: Some("bad..name".to_string()),
-            message: None,
-            force: false,
-        })
-        .expect_err("invalid ref name");
-    assert!(matches!(invalid_err, Error::InvalidSnapshotName { .. }));
-
-    run_git(root, &["checkout", "--detach", "HEAD"]);
-    let detached = store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Index,
-            name: None,
-            message: None,
-            force: false,
-        })
-        .expect("detached head snapshot");
-    assert!(detached.name.as_str().starts_with("detached-"));
 
     let unborn_dir = TempDir::new().expect("unborn dir");
     run_git(unborn_dir.path(), &["init", "-b", "main"]);
     let unborn_store = SnapshotStore::new(GitRepo::discover(unborn_dir.path()).expect("discover"));
     let unborn_err = unborn_store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Both {
-                include_untracked: true,
-            },
-            name: None,
-            message: None,
-            force: false,
+        .create(SnapshotKind::Both {
+            untracked: UntrackedMode::Normal,
         })
         .expect_err("unborn head should fail");
     assert!(matches!(unborn_err, Error::UnbornHead));
@@ -624,13 +709,8 @@ fn edge_cases_empty_duplicate_force_invalid_detached_unborn_and_unmerged() {
 
     let conflict_store = SnapshotStore::new(GitRepo::discover(croot).expect("discover"));
     let unmerged_err = conflict_store
-        .create(&CreateRequest {
-            kind: SnapshotKind::Both {
-                include_untracked: false,
-            },
-            name: None,
-            message: None,
-            force: false,
+        .create(SnapshotKind::Both {
+            untracked: UntrackedMode::Excluded,
         })
         .expect_err("unmerged index should fail");
     assert!(matches!(unmerged_err, Error::UnmergedIndex));
